@@ -1,0 +1,12 @@
+.env
+venv/
+.venv/
+__pycache__/
+*.pyc
+reports/*.json
+reports/*.html
+reports/*.sqlite
+reports/*.db
+scope/*.txt
+!scope/.gitkeep
+.DS_Store
