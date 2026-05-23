@@ -86,6 +86,50 @@ COMMENT_KEYWORDS = re.compile(
     r"remove before prod|do not commit)\b"
 )
 
+# DOM-XSS / HTML-injection sinks. These are JavaScript constructs that turn
+# strings into live DOM, code, or navigation. Dangerous when fed untrusted data.
+DOM_XSS_SINKS: Dict[str, str] = {
+    "innerHTML_assignment": r"\.\s*(?:innerHTML|outerHTML)\s*\+?=",
+    "insert_adjacent_html": r"\.\s*insertAdjacentHTML\s*\(",
+    "document_write": r"\bdocument\s*\.\s*write(?:ln)?\s*\(",
+    "eval_call": r"(?<![A-Za-z0-9_$.])eval\s*\(",
+    "function_constructor": r"\bnew\s+Function\s*\(",
+    "settimeout_string": r"\bset(?:Timeout|Interval)\s*\(\s*['\"`]",
+    "jquery_html_sink": (
+        r"\$\s*\([^)]{0,200}\)\s*\.\s*"
+        r"(?:html|append|prepend|after|before|replaceWith|wrap|wrapAll|wrapInner)\s*\("
+    ),
+    "jquery_selector_concat": r"\$\s*\(\s*['\"][^'\"]*['\"]?\s*\+",
+    "react_dangerously_set_inner_html": r"\bdangerouslySetInnerHTML\b",
+    "vue_v_html": r"(?:\s|\")v-html\s*=",
+    "angular_inner_html_binding": r"\[innerHTML\]\s*=",
+    "angular_bypass_security_trust": (
+        r"\bbypassSecurityTrust(?:Html|Script|Url|ResourceUrl|Style)\s*\("
+    ),
+    "location_assignment": r"\b(?:window\s*\.\s*)?location(?:\s*\.\s*href)?\s*=(?!=)",
+}
+
+# Common DOM sources: user-controllable strings the browser exposes to JS.
+DOM_XSS_SOURCES: Dict[str, str] = {
+    "location_hash": r"\blocation\s*\.\s*hash\b",
+    "location_search": r"\blocation\s*\.\s*search\b",
+    "location_href_read": r"\blocation\s*\.\s*href\b",
+    "location_pathname": r"\blocation\s*\.\s*pathname\b",
+    "document_url": r"\bdocument\s*\.\s*(?:URL|documentURI|baseURI)\b",
+    "document_referrer": r"\bdocument\s*\.\s*referrer\b",
+    "document_cookie_read": r"\bdocument\s*\.\s*cookie\b",
+    "window_name": r"\bwindow\s*\.\s*name\b",
+    "storage_get_item": r"\b(?:local|session)Storage\s*\.\s*getItem\s*\(",
+    "url_search_params": r"\bnew\s+URLSearchParams\s*\(|\.\s*searchParams\b",
+    "post_message_listener": (
+        r"addEventListener\s*\(\s*['\"]message['\"]"
+    ),
+}
+
+# Default proximity (in characters) for correlating a source to a sink in the
+# same file. Tuned to roughly one short function body's worth of distance.
+DOM_XSS_PROXIMITY_CHARS = 600
+
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
@@ -117,6 +161,7 @@ class ScanResult:
     discovered_urls: List[str] = field(default_factory=list)
     findings: List[Finding] = field(default_factory=list)
     ai_triage: Optional[str] = None
+    ai_report_path: Optional[str] = None
     new_findings_vs_previous: Optional[int] = None
 
 
@@ -190,6 +235,34 @@ def context_snippet(text: str, start: int, end: int, radius: int = 80) -> str:
 def same_registered_domain(a: str, b: str) -> bool:
     ea, eb = tldextract.extract(a), tldextract.extract(b)
     return (ea.domain, ea.suffix) == (eb.domain, eb.suffix) and ea.domain != ""
+
+
+class ProgressReporter:
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+
+    def start(self, target: str) -> None:
+        if not self.enabled:
+            return
+        print(
+            r"""
+   ____                  _____                              ___                __
+  / __ \____ _____ ____ / ___/____  __  _____________     /   |  ____  ____ _/ /_  ______  ___  _____
+ / /_/ / __ `/ __ `/ _ \\__ \/ __ \/ / / / ___/ ___/ _ \   / /| | / __ \/ __ `/ / / / / / /_  / / _ \/ ___/
+/ ____/ /_/ / /_/ /  __/__/ / /_/ / /_/ / /  / /__/  __/  / ___ |/ / / / /_/ / / /_/ /_/ / / /_/  __/ /
+/_/    \__,_/\__, /\___/____/ .___/\__,_/_/   \___/\___/  /_/  |_/_/ /_/\__,_/_/\__, /\__, / /___/\___/_/
+            /____/         /_/                                                  /____//____/
+"""
+        )
+        print(f"[>] Target: {target}", flush=True)
+
+    def step(self, message: str) -> None:
+        if self.enabled:
+            print(f"[>] {message}", flush=True)
+
+    def done(self, message: str) -> None:
+        if self.enabled:
+            print(f"[+] {message}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +360,146 @@ def extract_inline_scripts(source_url: str, html: str) -> List[Finding]:
         inline_js = script.string or script.get_text() or ""
         if inline_js.strip():
             findings.extend(scan_text(source_url, f"inline_script_{index}", inline_js))
+    return findings
+
+
+def iter_inline_scripts(html: str) -> Iterable[Tuple[int, str]]:
+    """Yield (index, script_text) for each inline <script> in the document."""
+    soup = BeautifulSoup(html, "lxml")
+    for index, script in enumerate(soup.find_all("script")):
+        if script.get("src"):
+            continue
+        inline_js = script.string or script.get_text() or ""
+        if inline_js.strip():
+            yield index, inline_js
+
+
+def _has_dynamic_argument(text: str, sink_end: int, lookahead: int = 200) -> bool:
+    """Heuristic: does the sink look like it's being fed a dynamic value?"""
+    snippet = text[sink_end : sink_end + lookahead]
+    head = snippet[: min(120, len(snippet))]
+    return bool(re.search(r"\+|\$\{|`", head))
+
+
+def scan_dom_xss(
+    source_url: str,
+    location: str,
+    text: str,
+    proximity: int = DOM_XSS_PROXIMITY_CHARS,
+) -> List[Finding]:
+    """Detect DOM-XSS / HTML-injection sinks and correlate them to nearby sources.
+
+    Severity model:
+      - high  : a sink occurs within `proximity` characters of a known source
+                (likely a tainted data flow worth manual review).
+      - medium: a sink is fed something that looks dynamic (string
+                concatenation, template literal) but no source is nearby.
+      - Standalone sources or standalone sinks without either signal are
+        intentionally NOT emitted to keep noise down on bundled JS.
+    """
+    sinks: List[Tuple[str, int, int]] = []
+    for name, pattern in DOM_XSS_SINKS.items():
+        for match in re.finditer(pattern, text):
+            sinks.append((name, match.start(), match.end()))
+
+    sources: List[Tuple[str, int, int]] = []
+    for name, pattern in DOM_XSS_SOURCES.items():
+        for match in re.finditer(pattern, text):
+            sources.append((name, match.start(), match.end()))
+
+    findings: List[Finding] = []
+    correlated_sink_keys: Set[Tuple[int, int]] = set()
+
+    for sink_name, sink_start, sink_end in sinks:
+        for source_name, source_start, source_end in sources:
+            distance = min(
+                abs(sink_start - source_end),
+                abs(source_start - sink_end),
+            )
+            if distance > proximity:
+                continue
+            correlated_sink_keys.add((sink_start, sink_end))
+            lo = min(sink_start, source_start)
+            hi = max(sink_end, source_end)
+            findings.append(
+                Finding(
+                    source_url=source_url,
+                    location=location,
+                    finding_type="dom_xss_sink_with_source",
+                    severity_hint="high",
+                    match=f"{sink_name} <- {source_name}",
+                    context=context_snippet(text, lo, hi, radius=80)[:600],
+                )
+            )
+            break
+
+    for sink_name, sink_start, sink_end in sinks:
+        if (sink_start, sink_end) in correlated_sink_keys:
+            continue
+        if not _has_dynamic_argument(text, sink_end):
+            continue
+        findings.append(
+            Finding(
+                source_url=source_url,
+                location=location,
+                finding_type="dom_xss_dynamic_sink",
+                severity_hint="medium",
+                match=sink_name,
+                context=context_snippet(text, sink_start, sink_end, radius=100)[:500],
+            )
+        )
+
+    return findings
+
+
+def scan_security_headers(source_url: str, headers: Dict[str, str]) -> List[Finding]:
+    """Flag missing/weak security headers that aggravate HTML injection / XSS."""
+    findings: List[Finding] = []
+    csp = headers.get("Content-Security-Policy") or headers.get(
+        "content-security-policy"
+    )
+    if not csp:
+        findings.append(
+            Finding(
+                source_url=source_url,
+                location="response_headers",
+                finding_type="missing_csp_header",
+                severity_hint="medium",
+                match="Content-Security-Policy header not set",
+                context=(
+                    "No CSP header was returned for this page. Successful HTML "
+                    "injection / DOM-XSS has fewer browser-level mitigations."
+                ),
+            )
+        )
+        return findings
+
+    lowered = csp.lower()
+    snippet = csp[:300]
+    if "'unsafe-inline'" in lowered and (
+        "script-src" in lowered or "default-src" in lowered
+    ):
+        findings.append(
+            Finding(
+                source_url=source_url,
+                location="response_headers",
+                finding_type="csp_unsafe_inline",
+                severity_hint="medium",
+                match="unsafe-inline in script-src/default-src",
+                context=f"CSP value: {snippet}",
+            )
+        )
+    if "'unsafe-eval'" in lowered:
+        findings.append(
+            Finding(
+                source_url=source_url,
+                location="response_headers",
+                finding_type="csp_unsafe_eval",
+                severity_hint="medium",
+                match="unsafe-eval present",
+                context=f"CSP value: {snippet}",
+            )
+        )
     return findings
 
 
@@ -569,16 +782,23 @@ def scan_page(
     page_url: str,
     fetch_maps: bool,
     scope: Optional[Set[str]],
+    dom_xss: bool = True,
+    header_checks: bool = True,
+    progress: Optional[ProgressReporter] = None,
 ) -> Tuple[List[Finding], List[str], List[str]]:
     findings: List[Finding] = []
     fetched: List[str] = []
     scripts: List[str] = []
 
     try:
+        if progress:
+            progress.step(f"Fetching HTML page: {page_url}")
         response = http.get(page_url)
         response.raise_for_status()
         html = response.text
     except requests.RequestException as error:
+        if progress:
+            progress.step(f"Fetch failed for page: {page_url}")
         return (
             [
                 Finding(
@@ -595,19 +815,48 @@ def scan_page(
         )
 
     fetched.append(page_url)
+    if progress:
+        progress.step("Scanning HTML source, inline scripts, and comments")
     findings.extend(scan_text(page_url, "html_source", html))
     findings.extend(extract_html_comments(page_url, html))
     findings.extend(extract_inline_scripts(page_url, html))
 
+    if header_checks:
+        if progress:
+            progress.step("Checking response security headers (CSP)")
+        findings.extend(scan_security_headers(page_url, dict(response.headers)))
+
+    if dom_xss:
+        if progress:
+            progress.step("Scanning inline scripts for DOM-XSS sinks/sources")
+        for script_index, inline_js in iter_inline_scripts(html):
+            findings.extend(
+                scan_dom_xss(
+                    page_url,
+                    f"inline_script_{script_index}",
+                    inline_js,
+                )
+            )
+
     scripts = extract_script_urls(page_url, html)
-    for script_url in scripts:
+    if progress:
+        progress.step(f"Found {len(scripts)} linked script asset(s)")
+    for index, script_url in enumerate(scripts, start=1):
         if not host_in_scope(script_url, scope):
+            if progress:
+                progress.step(f"Skipping out-of-scope script asset: {script_url}")
             continue
         try:
+            if progress:
+                progress.step(
+                    f"Fetching JavaScript asset {index}/{len(scripts)}: {script_url}"
+                )
             js_response = http.get(script_url)
             js_response.raise_for_status()
             js_text = js_response.text
         except requests.RequestException as error:
+            if progress:
+                progress.step(f"Fetch failed for JavaScript asset: {script_url}")
             findings.append(
                 Finding(
                     source_url=script_url,
@@ -621,13 +870,23 @@ def scan_page(
             continue
 
         fetched.append(script_url)
+        if progress:
+            progress.step(f"Scanning JavaScript asset {index}/{len(scripts)}")
         findings.extend(scan_text(script_url, "external_javascript", js_text))
+        if dom_xss:
+            findings.extend(
+                scan_dom_xss(script_url, "external_javascript", js_text)
+            )
 
         if fetch_maps:
+            if progress:
+                progress.step(f"Checking source-map reference for asset {index}")
             map_info = fetch_source_map(http, script_url, js_text)
             if map_info:
                 map_url, map_text, sources = map_info
                 fetched.append(map_url)
+                if progress:
+                    progress.step(f"Source map reachable: {map_url}")
                 findings.append(
                     Finding(
                         source_url=map_url,
@@ -657,24 +916,40 @@ def scan_target(
     discover: bool = True,
     scope: Optional[Set[str]] = None,
     db_path: Optional[str] = None,
+    dom_xss: bool = True,
+    header_checks: bool = True,
+    progress: Optional[ProgressReporter] = None,
 ) -> ScanResult:
     http = HttpClient(delay_seconds=delay_seconds)
     started = datetime.now(timezone.utc).isoformat()
     result = ScanResult(target=target, started_at=started)
 
+    if progress:
+        progress.start(target)
+        progress.step("Checking scope allowlist")
     if not host_in_scope(target, scope):
         raise PermissionError(f"Target {target} is not in scope file.")
+    if progress:
+        progress.done("Scope check passed")
 
     seen_pages: Set[str] = set()
     queue: deque = deque([(target, 0)])
 
     if discover:
+        if progress:
+            progress.step("Discovering URLs from robots.txt")
         for url in discover_from_robots(http, target):
             if host_in_scope(url, scope) and same_registered_domain(url, target):
                 result.discovered_urls.append(url)
+        if progress:
+            progress.step("Discovering URLs from sitemap.xml")
         for url in discover_from_sitemap(http, target):
             if host_in_scope(url, scope) and same_registered_domain(url, target):
                 result.discovered_urls.append(url)
+        if progress:
+            progress.done(
+                f"Discovery complete: {len(result.discovered_urls)} URL(s) found"
+            )
         if crawl:
             for url in result.discovered_urls:
                 queue.append((url, 1))
@@ -689,7 +964,19 @@ def scan_target(
             continue
         seen_pages.add(page_url)
 
-        page_findings, fetched, scripts = scan_page(http, page_url, fetch_maps, scope)
+        if progress:
+            progress.step(
+                f"Scanning page {len(seen_pages)}/{max_pages} at depth {depth}: {page_url}"
+            )
+        page_findings, fetched, scripts = scan_page(
+            http,
+            page_url,
+            fetch_maps,
+            scope,
+            dom_xss=dom_xss,
+            header_checks=header_checks,
+            progress=progress,
+        )
         all_findings.extend(page_findings)
         result.fetched_assets.extend(fetched)
         for script_url in scripts:
@@ -698,6 +985,8 @@ def scan_target(
 
         if crawl and depth < max_depth:
             try:
+                if progress:
+                    progress.step(f"Extracting same-origin links from: {page_url}")
                 response = http.get(page_url)
                 if response.ok and "html" in response.headers.get(
                     "Content-Type", ""
@@ -708,10 +997,14 @@ def scan_target(
             except requests.RequestException:
                 pass
 
+    if progress:
+        progress.step("Deduplicating and sorting findings")
     result.findings = dedupe_and_sort(all_findings)
     result.finished_at = datetime.now(timezone.utc).isoformat()
 
     if db_path:
+        if progress:
+            progress.step(f"Persisting findings to SQLite: {db_path}")
         connection = open_db(db_path)
         try:
             result.new_findings_vs_previous = persist_findings(
@@ -721,7 +1014,17 @@ def scan_target(
             connection.close()
 
     if use_ai and result.findings:
+        if progress:
+            progress.step("Running AI triage on masked findings")
         result.ai_triage = ai_triage(result.findings)
+        if progress:
+            progress.done("AI triage complete")
+
+    if progress:
+        progress.done(
+            f"Scan complete: {len(result.findings)} finding(s), "
+            f"{len(result.fetched_assets)} asset(s) fetched"
+        )
 
     return result
 
@@ -737,7 +1040,55 @@ def result_to_dict(result: ScanResult) -> Dict:
     return payload
 
 
-def print_summary(result: ScanResult, preview: int = 20) -> None:
+def strip_markdown_fence(markdown: str) -> str:
+    text = markdown.strip()
+    if text.startswith("```markdown") and text.endswith("```"):
+        return text[len("```markdown") : -3].strip()
+    if text.startswith("```") and text.endswith("```"):
+        return text[3:-3].strip()
+    return text
+
+
+def ai_report_path_for_json(output_path: str, ai_report_dir: Optional[str]) -> str:
+    base_name = os.path.splitext(os.path.basename(output_path))[0]
+    if ai_report_dir:
+        report_dir = ai_report_dir
+    else:
+        report_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), "ai")
+    os.makedirs(report_dir, exist_ok=True)
+    return os.path.join(report_dir, f"{base_name}-ai-triage.md")
+
+
+def save_ai_report(
+    result: ScanResult,
+    output_path: str,
+    ai_report_dir: Optional[str] = None,
+) -> Optional[str]:
+    if not result.ai_triage:
+        return None
+
+    report_path = ai_report_path_for_json(output_path, ai_report_dir)
+    generated_at = datetime.now(timezone.utc).isoformat()
+    markdown = strip_markdown_fence(result.ai_triage)
+    contents = f"""# AI Triage Report
+
+Target: `{result.target}`  
+Generated: `{generated_at}`  
+Findings reviewed: `{len(result.findings)}`
+
+{markdown}
+"""
+    with open(report_path, "w", encoding="utf-8") as handle:
+        handle.write(contents)
+    result.ai_report_path = report_path
+    return report_path
+
+
+def print_summary(
+    result: ScanResult,
+    preview: int = 20,
+    show_ai: bool = False,
+) -> None:
     print(f"[+] Target: {result.target}")
     print(f"[+] Started: {result.started_at}")
     print(f"[+] Finished: {result.finished_at}")
@@ -766,8 +1117,14 @@ def print_summary(result: ScanResult, preview: int = 20) -> None:
 
     if result.ai_triage:
         print()
-        print("========== AI TRIAGE ==========")
-        print(result.ai_triage)
+        if result.ai_report_path:
+            print(f"[+] AI triage report saved to: {result.ai_report_path}")
+        else:
+            print("[+] AI triage generated.")
+        if show_ai:
+            print()
+            print("========== AI TRIAGE ==========")
+            print(result.ai_triage)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -791,6 +1148,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-discover",
         action="store_true",
         help="Skip robots.txt and sitemap.xml discovery.",
+    )
+    parser.add_argument(
+        "--no-dom-xss",
+        action="store_true",
+        help=(
+            "Skip HTML-injection / DOM-XSS sink/source detection in JavaScript."
+        ),
+    )
+    parser.add_argument(
+        "--no-header-checks",
+        action="store_true",
+        help="Skip response security-header checks (Content-Security-Policy).",
     )
     parser.add_argument(
         "--crawl",
@@ -832,6 +1201,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="How many findings to print to stdout.",
     )
+    parser.add_argument(
+        "--ai-report-dir",
+        default=None,
+        help=(
+            "Directory for standalone AI triage Markdown reports. "
+            "Defaults to reports/ai next to the JSON report."
+        ),
+    )
+    parser.add_argument(
+        "--show-ai",
+        action="store_true",
+        help="Also print the full AI triage report to stdout.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Hide progress/loading output and only print the final summary.",
+    )
     return parser
 
 
@@ -848,6 +1235,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     scope = load_scope(args.scope)
+    progress = ProgressReporter(enabled=not args.quiet)
 
     try:
         result = scan_target(
@@ -861,6 +1249,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             discover=not args.no_discover,
             scope=scope,
             db_path=args.db,
+            dom_xss=not args.no_dom_xss,
+            header_checks=not args.no_header_checks,
+            progress=progress,
         )
     except PermissionError as error:
         print(f"[!] {error}", file=sys.stderr)
@@ -871,12 +1262,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     output_path = args.output or default_output_path(args.url)
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+    ai_report_path = save_ai_report(
+        result,
+        output_path=output_path,
+        ai_report_dir=args.ai_report_dir,
+    )
     with open(output_path, "w", encoding="utf-8") as handle:
         json.dump(result_to_dict(result), handle, indent=2)
 
-    print_summary(result, preview=args.preview)
+    print_summary(result, preview=args.preview, show_ai=args.show_ai)
     print()
     print(f"[+] Full report saved to: {output_path}")
+    if ai_report_path:
+        print(f"[+] AI Markdown report saved to: {ai_report_path}")
     return 0
 
 

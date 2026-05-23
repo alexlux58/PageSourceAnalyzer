@@ -29,6 +29,9 @@ python scanner.py https://example.com
 # With AI triage (masked findings only are sent to the model).
 python scanner.py https://example.com --ai
 
+# AI triage is also saved as Markdown under reports/ai/ by default.
+python scanner.py https://example.com --ai --ai-report-dir reports/ai
+
 # Crawl the target same-origin, up to 25 pages, depth 2, 0.5s between requests.
 python scanner.py https://target.example \
   --crawl --max-pages 25 --max-depth 2 --delay 0.5
@@ -41,6 +44,10 @@ python scanner.py https://target.example --db reports/history.sqlite
 ```
 
 Every run also writes a full JSON report to `reports/<host>-<timestamp>.json`.
+When `--ai` is enabled, the AI triage is saved separately as
+`reports/ai/<host>-<timestamp>-ai-triage.md`. Use `--show-ai` if you also
+want the full AI triage printed in the terminal. Use `--quiet` to hide the
+progress/loading output.
 
 ## Scope files
 
@@ -76,6 +83,56 @@ Deterministic rules (regex + entropy):
   commit`, `remove before prod`, etc.
 - High-entropy strings (>=4.2 bits/char) inside quoted literals,
   flagged as `medium` for manual validation
+
+### HTML injection / DOM-XSS
+
+Static review of inline and external JavaScript for the classic OWASP
+WSTG-CLNT-03 pattern: an untrusted **source** flowing into a dangerous
+**sink**. No payloads are sent, no scripts are executed.
+
+Sinks detected:
+
+- `element.innerHTML` / `outerHTML` assignments, `insertAdjacentHTML`
+- `document.write` / `document.writeln`
+- `eval(...)`, `new Function(...)`, `setTimeout("...string...")` /
+  `setInterval("...string...")`
+- jQuery sinks: `.html()`, `.append()`, `.prepend()`, `.after()`,
+  `.before()`, `.replaceWith()`, and selectors built by string
+  concatenation (`$("div[id=" + t + "]")`)
+- React `dangerouslySetInnerHTML`
+- Vue `v-html`, Angular `[innerHTML]`, Angular `bypassSecurityTrust*`
+- Direct `location` / `location.href` assignment
+
+Sources detected:
+
+- `location.hash`, `location.search`, `location.href`, `location.pathname`
+- `document.URL`, `document.documentURI`, `document.baseURI`,
+  `document.referrer`, `document.cookie`
+- `window.name`
+- `localStorage.getItem` / `sessionStorage.getItem`
+- `URLSearchParams` / `.searchParams`
+- `window.addEventListener("message", ...)` (postMessage receiver)
+
+Severity:
+
+- `high` — a source appears within ~600 characters of a sink in the same
+  file (likely tainted data flow worth manual review).
+- `medium` — a sink is fed something dynamic (string concatenation or
+  template literal) but no source is nearby.
+- Standalone sinks/sources are intentionally **not** reported, because
+  bundled framework code contains them everywhere and they drown the
+  signal. Disable with `--no-dom-xss` if you want to skip the pass.
+
+### Response security headers
+
+After fetching a page the scanner inspects the response headers for
+mitigations that matter for HTML injection / DOM-XSS:
+
+- `missing_csp_header` — no `Content-Security-Policy` header set
+- `csp_unsafe_inline` — `'unsafe-inline'` in `script-src` / `default-src`
+- `csp_unsafe_eval` — `'unsafe-eval'` anywhere in the policy
+
+Disable with `--no-header-checks`.
 
 ## What it does *not* do
 
